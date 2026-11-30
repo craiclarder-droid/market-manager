@@ -85,7 +85,10 @@ function daysUntil(ds){if(!ds)return null;return Math.ceil((new Date(ds+'T12:00:
 function activeEvent(e){return !['Cancelled','Declined','Ignored'].includes(e.status)}
 function traderName(e){return String(e.assignedTrader||'James').trim()||'James'}
 function coverReady(e){return traderName(e)==='James'||e.coverConfirmed===true}
-function eventClashes(e){if(!e.date||!activeEvent(e))return 0;return data.events.filter(x=>x.id!==e.id&&x.date===e.date&&activeEvent(x)&&(!coverReady(e)||!coverReady(x)||traderName(e).toLowerCase()===traderName(x).toLowerCase())).length+(traderName(e)==='James'?data.personal.filter(x=>x.date===e.date).length:0)}
+function clashMinutes(t){const m=String(t||'').match(/^(\d{1,2}):(\d{2})$/);return m&&+m[1]<24&&+m[2]<60?+m[1]*60+ +m[2]:null}
+function clashWindow(e){const starts=[e.setupFrom,e.arrivalDeadline,e.tradeStart].map(clashMinutes).filter(x=>x!==null),ends=[e.tradeFinish,e.packStart,e.packFinish].map(clashMinutes).filter(x=>x!==null);if(!starts.length||!ends.length)return null;const start=Math.min(...starts),end=Math.max(...ends);return end>start?{start,end}:null}
+function timeClash(a,b){const x=clashWindow(a),y=clashWindow(b);if(!x||!y)return true;return x.start<y.end&&y.start<x.end}
+function eventClashes(e){if(!e.date||!activeEvent(e))return 0;return data.events.filter(x=>x.id!==e.id&&x.date===e.date&&activeEvent(x)&&(!coverReady(e)||!coverReady(x)||traderName(e).toLowerCase()===traderName(x).toLowerCase())&&timeClash(e,x)).length+(traderName(e).toLowerCase()==='james'?data.personal.filter(x=>x.date===e.date).length:0)}
 
 function actionQueue(){
   let out=[];
@@ -201,7 +204,7 @@ function calendarPage(){
  let y=calendarCursor.getFullYear(),mo=calendarCursor.getMonth(),first=new Date(y,mo,1),last=new Date(y,mo+1,0),offset=(first.getDay()+6)%7,cells='';
  for(let i=0;i<offset;i++)cells+='<div></div>';
  for(let d=1;d<=last.getDate();d++){let ds=`${y}-${String(mo+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`,es=data.events.filter(e=>e.date===ds&&activeEvent(e)),ps=data.personal.filter(e=>e.date===ds),clash=es.some(e=>eventClashes(e)>0);cells+=`<div class="day ${clash?'clash':''}"><b>${d}${clash?' ⚠':''}</b>${es.map(e=>`<div class="calitem" data-action="editEvent" data-id="${e.id}">${esc(eventDisplayName(e))}</div>`).join('')}${ps.map(e=>`<div class="calitem personal">${esc(e.title)}</div>`).join('')}</div>`}
- return `<div class="row"><div><h2>Calendar</h2><div class="muted">${first.toLocaleString('en-GB',{month:'long',year:'numeric'})}</div></div><div><button data-action="prevMonth">←</button> <button data-action="thisMonth">Today</button> <button data-action="nextMonth">→</button> <button data-action="addPersonal">+ Personal</button></div></div><br><div class="calendar">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=>`<b>${x}</b>`).join('')}${cells}</div><p class="muted">⚠ marks dates with more than one market/personal commitment.</p>`;
+ return `<div class="row"><div><h2>Calendar</h2><div class="muted">${first.toLocaleString('en-GB',{month:'long',year:'numeric'})}</div></div><div><button data-action="prevMonth">←</button> <button data-action="thisMonth">Today</button> <button data-action="nextMonth">→</button> <button data-action="addPersonal">+ Personal</button></div></div><br><div class="calendar">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=>`<b>${x}</b>`).join('')}${cells}</div><p class="muted">⚠ marks overlapping market times, missing timings or same-day personal commitments. Check travel time between separate bookings.</p>`;
 }
 
 function applicationsPage(){
