@@ -88,7 +88,8 @@ function coverReady(e){return traderName(e)==='James'||e.coverConfirmed===true}
 function clashMinutes(t){const m=String(t||'').match(/^(\d{1,2}):(\d{2})$/);return m&&+m[1]<24&&+m[2]<60?+m[1]*60+ +m[2]:null}
 function clashWindow(e){const starts=[e.setupFrom,e.arrivalDeadline,e.tradeStart].map(clashMinutes).filter(x=>x!==null),ends=[e.tradeFinish,e.packStart,e.packFinish].map(clashMinutes).filter(x=>x!==null);if(!starts.length||!ends.length)return null;const start=Math.min(...starts),end=Math.max(...ends);return end>start?{start,end}:null}
 function timeClash(a,b){const x=clashWindow(a),y=clashWindow(b);if(!x||!y)return true;return x.start<y.end&&y.start<x.end}
-function eventClashes(e){if(!e.date||!activeEvent(e))return 0;return data.events.filter(x=>x.id!==e.id&&x.date===e.date&&activeEvent(x)&&(!coverReady(e)||!coverReady(x)||traderName(e).toLowerCase()===traderName(x).toLowerCase())&&timeClash(e,x)).length+(traderName(e).toLowerCase()==='james'?data.personal.filter(x=>x.date===e.date).length:0)}
+function personalOnDay(p,day){return !!p.date&&p.date<=day&&day<=(p.endDate||p.date)}
+function eventClashes(e){if(!e.date||!activeEvent(e))return 0;return data.events.filter(x=>x.id!==e.id&&x.date===e.date&&activeEvent(x)&&(!coverReady(e)||!coverReady(x)||traderName(e).toLowerCase()===traderName(x).toLowerCase())&&timeClash(e,x)).length+(traderName(e).toLowerCase()==='james'?data.personal.filter(x=>personalOnDay(x,e.date)).length:0)}
 
 function actionQueue(){
   let out=[];
@@ -220,7 +221,7 @@ function calCard(e,compact=false){const w=clashWindow(e);return `<button data-ac
 function calendarPage(){
  const d=calendarCursor,y=d.getFullYear(),mo=d.getMonth(),first=new Date(y,mo,1),last=new Date(y,mo+1,0),ds=calDate(d),week=calShift(d,-((d.getDay()+6)%7)),dates=Array.from({length:7},(_,i)=>calShift(week,i));
  const header=`<div class="row"><h2>Calendar</h2><button data-action="addPersonal">+ Personal</button></div><div class="actions">${['month','week','day'].map(v=>`<button class="${calendarView===v?'primary':''}" data-action="calView" data-id="${v}">${v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><div class="row" style="margin:12px 0"><button data-action="prevMonth">←</button><b>${calendarView==='month'?first.toLocaleString('en-GB',{month:'long',year:'numeric'}):calendarView==='week'?fmtDate(calDate(week))+' – '+fmtDate(calDate(dates[6])):fmtDate(ds)}</b><button data-action="nextMonth">→</button><button data-action="thisMonth">Today</button></div>`;
- const personal=day=>data.personal.filter(p=>p.date===day).map(p=>`<div class="calitem personal">${esc(p.title)}</div>`).join('');
+ const personal=day=>data.personal.filter(p=>personalOnDay(p,day)).map(p=>`<div class="calitem personal">${esc(p.title)}</div>`).join('');
  let body='';
  if(calendarView==='month'){
  let cells='';for(let i=0;i<(first.getDay()+6)%7;i++)cells+='<div></div>';
@@ -483,7 +484,7 @@ function openEvent(id,marketId,draft=null){
   };
 }
 function openEventObject(obj,id){let idx=data.events.findIndex(x=>x.id===obj.id); if(idx>=0)data.events[idx]=obj; else if(id){} openEvent(id||null,obj.marketId)}
-function openPersonal(){$('#formBody').innerHTML='<h2>Personal commitment</h2>'+field('What is it?','title')+field('Date','date',today(),'date');$('#modal').showModal();$('#form').onsubmit=ev=>{ev.preventDefault();if(ev.submitter?.value==='cancel'){$('#modal').close();return}const f=new FormData(ev.target),title=String(f.get('title')||'').trim(),date=f.get('date');if(!title||!date){alert('Enter a title and choose a date.');return}data.personal.push({id:uid('p'),title,date});$('#modal').close();save()}}
+function openPersonal(){$('#formBody').innerHTML='<h2>Personal commitment</h2>'+field('What is it?','title')+field('Start date','date',today(),'date')+field('End date (optional, inclusive)','endDate','','date');$('#modal').showModal();$('#form').onsubmit=ev=>{ev.preventDefault();if(ev.submitter?.value==='cancel'){$('#modal').close();return}const f=new FormData(ev.target),title=String(f.get('title')||'').trim(),date=f.get('date');if(!title||!date){alert('Enter a title and choose a date.');return}const endDate=String(f.get('endDate')||date);if(endDate<date){alert('End date must be on or after the start date.');return}data.personal.push({id:uid('p'),title,date,endDate});$('#modal').close();save()}}
 async function startMarketManager(){
   const { data: { user } } = await supabaseClient.auth.getUser();
   if(!user){showMarketLogin();return;}
