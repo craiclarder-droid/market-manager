@@ -128,6 +128,40 @@ function forecastForEvent(e){
  return {expected,pouches,buffer,byBlend,profile,confidence:confidenceLabel(st?.count||0,profile.events)};
 }
 function marketStats(mid){let es=data.events.filter(e=>e.marketId===mid&&e.results&&e.results.takings!==''&&e.results.takings!=null);if(!es.length)return null;let vals=es.map(e=>Number(e.results.takings||0));return {count:es.length,avg:vals.reduce((a,b)=>a+b,0)/vals.length,best:Math.max(...vals),worst:Math.min(...vals),avgNet:es.reduce((a,e)=>a+eventNet(e),0)/es.length,avgHourly:es.reduce((a,e)=>a+eventHourly(e),0)/es.length}}
+
+function bookingEconomics(revenue,fee,travel,extras,hours,margin,target){
+ const fixed=fee+travel+extras, contribution=revenue*margin-fixed;
+ return {fixed,contribution,hourly:hours>0?contribution/hours:null,breakEven:fixed/margin,required:(fixed+hours*target)/margin,maxFee:Math.max(0,Math.min(revenue*.15,revenue*margin-travel-extras-hours*target))};
+}
+function investmentHistory(mid,type){
+ return data.events.filter(e=>e.marketId===mid&&e.status==='Completed'&&e.results?.takings!==''&&e.results?.takings!=null&&Number.isFinite(Number(e.results.takings))&&(!type||(e.eventType||'')===type));
+}
+function investmentActual(e){
+ const r=e.results||{},p=e.investment||{},rev=Number(r.takings||0),margin=Number(p.margin??75)/100;
+ const travel=r.travelCost!==''&&r.travelCost!=null?Number(r.travelCost):r.returnMiles!==''&&r.returnMiles!=null?Number(r.returnMiles)*Number(data.settings.mileageRate||.55):null;
+ const hours=Number(r.totalHours||0);
+ const product=r.productCost!==''&&r.productCost!=null?Number(r.productCost):rev*(1-margin);
+ const contribution=rev-product-Number(e.pitchFee||0)-(travel??0)-expenseTotal(e);
+ return {rev,contribution,hourly:hours>0&&travel!==null?contribution/hours:null,estimated:r.productCost===''||r.productCost==null,missingTravel:travel===null};
+}
+function investmentFields(e){
+ const p=e.investment||{};
+ return '<h3>Booking safeguard</h3><p class="muted">Assess before paying. Margin is after product and variable selling costs; extras include other event costs. Enter total hours including travel, prep and packing.</p>'+field('Expected takings (£; blank uses comparable history)','investRevenue',p.revenue??'','number')+field('Estimated return miles','investMiles',p.miles??'','number')+field('Other estimated costs (£)','investExtras',p.extras??0,'number')+field('Total hours committed','investHours',p.hours??'','number')+field('Contribution margin (%) before event costs','investMargin',p.margin??75,'number')+field('Target contribution per hour (£)','investTarget',p.target??25,'number')+'<button type="button" id="investmentCheck">Assess booking</button><div id="investmentResult"></div>';
+}
+function assessInvestment(e){
+ const get=k=>document.querySelector('[name="'+k+'"]').value, hist=investmentHistory(e.marketId,get('eventType')).filter(x=>x.id!==e.id&&x.date<=(get('date')||today()));
+ const avg=hist.length?hist.reduce((s,x)=>s+Number(x.results.takings),0)/hist.length:null;
+ const raw=get('investRevenue'),rev=raw.trim()?Number(raw):avg,fee=Number(get('pitchFee')),miles=Number(get('investMiles')),extras=Number(get('investExtras')),hours=Number(get('investHours')),margin=Number(get('investMargin'))/100,target=Number(get('investTarget')),out=$('#investmentResult');
+ if(rev===null||!get('pitchFee').trim()||!get('investMiles').trim()||!get('investHours').trim()||![rev,fee,miles,extras,hours,margin,target].every(Number.isFinite)||Math.min(rev,fee,miles,extras,target)<0||hours<=0||margin<=0||margin>1){out.textContent='Enter expected revenue (or use history), pitch, return miles (0 if none), total hours and valid costs/margin.';return}
+ const travel=miles*Number(data.settings.mileageRate||.55),a=bookingEconomics(rev,fee,travel,extras,hours,margin,target),down=bookingEconomics(rev*.7,fee,travel,extras,hours,margin,target);
+ const verdict=a.hourly<target||fee>rev*.15?'Review / avoid at these assumptions':hist.length<2?'Unproven — investigate before paying':down.hourly<target?'Retest — downside misses target':'Worth considering';
+ out.innerHTML='<div class="card"><b>'+verdict+'</b><p>'+hist.length+' comparable completed results'+(avg!==null?' · historical average '+money(avg):'')+' · forecast '+money(rev)+'</p><p>Break-even '+money(a.breakEven)+' · approx. '+Math.ceil(a.breakEven/4)+' pouches at £4 (seasoning-only equivalent)</p><p>Minimum worthwhile takings '+money(a.required)+' · contribution '+money(a.contribution)+' · '+money(a.hourly)+'/hour</p><p>30% lower sales: '+money(down.contribution)+' · '+money(down.hourly)+'/hour</p><p>Suggested maximum pitch '+money(a.maxFee)+' (15% revenue cap and hourly target)</p><p class="muted">Estimates, not guaranteed sales or accounting profit. Check organiser evidence, clashes and refund terms before paying.</p></div>';
+}
+function investmentInsights(){
+ const rows=data.markets.map(m=>{const es=investmentHistory(m.id,'');const xs=es.map(investmentActual),known=xs.filter(x=>x.hourly!==null);return {m,n:xs.length,known:known.length,avg:known.length?known.reduce((s,x)=>s+x.hourly,0)/known.length:null}}).filter(x=>x.n).sort((a,b)=>(b.avg??-Infinity)-(a.avg??-Infinity));
+ return '<h3>Booking safeguards — historical hourly return</h3><p class="muted">Uses completed events with total hours and travel recorded. Product cost estimated at 25% of takings unless overridden; before owner wages and overheads. Mixed event types may differ.</p>'+rows.map(x=>'<div class="card"><b>'+esc(x.m.name)+'</b><p>'+(x.avg===null?'Insufficient cost/time data':money(x.avg)+'/hour · '+(x.known<2?'Retest / limited evidence':x.avg>=25?'Worth considering':'Review / avoid'))+' · '+x.known+'/'+x.n+' usable results</p></div>').join('');
+}
+
 function marketDecision(mid){
  let st=marketStats(mid),es=data.events.filter(e=>e.marketId===mid&&e.results&&e.results.takings!==''&&e.results.takings!=null);
  if(!st)return {label:'Unproven',tone:'neutral',reason:'No trading results logged yet.',score:null};
@@ -173,7 +207,7 @@ const markets=data.markets.map(m=>{const rows=es.filter(e=>e.marketId===m.id);re
 const months={};es.forEach(e=>{const k=(e.date||'Unknown').slice(0,7);if(!months[k])months[k]={count:0,net:0};months[k].count++;months[k].net+=eventNet(e)});
 const products={};es.forEach(e=>{Object.entries(blendSalesFromEvent(e)).forEach(([k,v])=>products[k]=(products[k]||0)+Number(v||0));(e.results.productSales||[]).forEach(p=>products[p.name]=(products[p.name]||0)+Number(p.quantity||0))});
 const row=(name,value,detail='')=>`<div class="card"><div class="row"><div><b>${esc(name)}</b><div class="muted">${esc(detail)}</div></div><b>${value}</b></div></div>`;
-return `<h2>Insights</h2><p class="muted">Analysis of saved results. Contribution excludes product costs and labour.</p><div class="grid"><div class="card"><div class="muted">Takings</div><div class="stat">${money(takings)}</div></div><div class="card"><div class="muted">Event contribution</div><div class="stat">${money(net)}</div></div><div class="card"><div class="muted">Results logged</div><div class="stat">${es.length}</div></div></div><h3>Markets by average contribution</h3><p class="muted">One result isn't enough to establish a trend.</p>${markets.map(x=>row(x.name,money(x.avg),x.count+' recorded events')).join('')||'<p>No results yet.</p>'}<h3>Monthly contribution</h3>${Object.keys(months).sort().reverse().map(k=>row(k,money(months[k].net),months[k].count+' events')).join('')||'<p>No results yet.</p>'}<h3>Products sold</h3>${Object.entries(products).filter(([k,v])=>v>0).sort((a,b)=>b[1]-a[1]).map(([k,v])=>row(k,v+' sold')).join('')||'<p>No product sales logged.</p>'}`;
+return `<h2>Insights</h2><p class="muted">Analysis of saved results. Contribution excludes product costs and labour.</p><div class="grid"><div class="card"><div class="muted">Takings</div><div class="stat">${money(takings)}</div></div><div class="card"><div class="muted">Event contribution</div><div class="stat">${money(net)}</div></div><div class="card"><div class="muted">Results logged</div><div class="stat">${es.length}</div></div></div>${investmentInsights()}<h3>Markets by average contribution</h3><p class="muted">One result isn't enough to establish a trend.</p>${markets.map(x=>row(x.name,money(x.avg),x.count+' recorded events')).join('')||'<p>No results yet.</p>'}<h3>Monthly contribution</h3>${Object.keys(months).sort().reverse().map(k=>row(k,money(months[k].net),months[k].count+' events')).join('')||'<p>No results yet.</p>'}<h3>Products sold</h3>${Object.entries(products).filter(([k,v])=>v>0).sort((a,b)=>b[1]-a[1]).map(([k,v])=>row(k,v+' sold')).join('')||'<p>No product sales logged.</p>'}`;
 }
 function weekPage(){const start=today(),end=new Date(Date.now()+6*86400000).toISOString().slice(0,10),es=data.events.filter(e=>e.date>=start&&e.date<=end&&['Booked','Paid'].includes(e.status)).sort((a,b)=>a.date.localeCompare(b.date)),known=es.filter(e=>marketStats(e.marketId)),fees=es.reduce((n,e)=>n+Number(e.pitchFee||0),0),expected=known.reduce((n,e)=>n+forecastForEvent(e).expected,0),stock=known.reduce((n,e)=>n+forecastForEvent(e).buffer,0);return `<h2>Next 7 days</h2><p class="muted">${fmtDate(start)} – ${fmtDate(end)} · confirmed bookings only</p><div class="grid"><div class="card"><div class="muted">Bookings</div><div class="stat">${es.length}</div></div><div class="card"><div class="muted">Pitch fees</div><div class="stat">${money(fees)}</div></div><div class="card"><div class="muted">Forecast takings (known markets)</div><div class="stat">${money(expected)}</div></div><div class="card"><div class="muted">Forecast pouches (known markets)</div><div class="stat">${stock}</div></div></div><p class="muted">${es.length-known.length} booking(s) without sales history are excluded from forecasts. Check stock and equipment for simultaneous events.</p>${es.map(eventCard).join('')||'<p>No confirmed bookings in the next seven days.</p>'}`}
 
@@ -360,7 +394,7 @@ function openEvent(id,marketId,draft=null){
     ${field('Pitch / stall number','pitch',e.pitch)}
     <div class="field"><label>Parking / loading</label><textarea name="parking">${esc(e.parking||'')}</textarea></div>
     <div class="field"><label>Organiser instructions</label><textarea name="instructions">${esc(e.instructions||'')}</textarea></div>
-    <h3>Market results</h3>
+    ${investmentFields(e)}<h3>Market results</h3>${field("Actual total hours including prep/travel","actualTotalHours",e.results?.totalHours??"","number")}${field("Actual product and variable selling costs (£; optional)","actualProductCost",e.results?.productCost??"","number")}
     <p class="muted">Fill this in after trading. Leave it blank beforehand.</p>
     <div class="two">${field('Total takings (£)','takings',e.results?.takings??'','number')}${field('Cash (£) - optional','cash',e.results?.cash??'','number')}</div>
     <div class="two">${field('Card (£) - optional','card',e.results?.card??'','number')}${field('Return mileage','returnMiles',e.results?.returnMiles??'','number')}</div>
@@ -379,6 +413,7 @@ function openEvent(id,marketId,draft=null){
   </div>`;
 
   $('#modal').showModal();
+  $('#investmentCheck').onclick=()=>assessInvestment(e);
 
   function renderExpenses(){
     let box=$('#expenses'); if(!box)return;
@@ -461,7 +496,8 @@ function openEvent(id,marketId,draft=null){
       tradeStart:f.get('tradeStart'),tradeFinish:f.get('tradeFinish'),packStart:e.packStart||'',
       packFinish:f.get('packFinish'),pitch:f.get('pitch'),parking:f.get('parking'),
       instructions:f.get('instructions'),notes:e.notes||'',checklist,
-      results:{takings:f.get('takings'),cash:f.get('cash'),card:f.get('card'),returnMiles:f.get('returnMiles'),travelCost:f.get('travelCost'),expenses,otherCosts:expenses.reduce((a,x)=>a+Number(x.amount||0),0),footfall:f.get('footfall'),weather:f.get('weather'),blendSales:Object.fromEntries(CRAIC_BLENDS.map(x=>[x,Number(f.get('blend_'+x)||0)])),productSales,bookAgain:f.get('bookAgain'),notes:f.get('resultNotes')}
+      investment:{revenue:f.get('investRevenue'),miles:f.get('investMiles'),extras:f.get('investExtras'),hours:f.get('investHours'),margin:f.get('investMargin'),target:f.get('investTarget')},
+      results:{...e.results,totalHours:f.get('actualTotalHours'),productCost:f.get('actualProductCost'),takings:f.get('takings'),cash:f.get('cash'),card:f.get('card'),returnMiles:f.get('returnMiles'),travelCost:f.get('travelCost'),expenses,otherCosts:expenses.reduce((a,x)=>a+Number(x.amount||0),0),footfall:f.get('footfall'),weather:f.get('weather'),blendSales:Object.fromEntries(CRAIC_BLENDS.map(x=>[x,Number(f.get('blend_'+x)||0)])),productSales,bookAgain:f.get('bookAgain'),notes:f.get('resultNotes')}
     };
     upsert(data.events,ne);
     $('#modal').close();
@@ -476,7 +512,7 @@ function openEvent(id,marketId,draft=null){
     copy.paid=false;
     copy.applicationDeadline='';
     copy.paymentDeadline='';
-    copy.results={};copy.assignedTrader='James';copy.coverConfirmed=false;copy.coverNotes='';
+    copy.results={};delete copy.investment;copy.assignedTrader='James';copy.coverConfirmed=false;copy.coverNotes='';
     copy.checklist=(copy.checklist||[]).map(c=>({...c,id:uid('c'),done:false}));
     $('#modal').close();
     openEvent(null,copy.marketId,copy);
