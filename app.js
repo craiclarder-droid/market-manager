@@ -38,13 +38,16 @@ async function saveToCloud(){
   return true;
 }
 async function loadFromCloud(){
-  const { data: { user } } = await supabaseClient.auth.getUser();
+  mmInvalidateExport();
+  const exportEpoch=mmExportEpoch;
+  const { data: { user }, error: authError } = await supabaseClient.auth.getUser();
   if(!user) return "no-user";
   const { data:row,error } = await supabaseClient.from(CLOUD_TABLE).select("data").eq("id",user.id).maybeSingle();
   if(error){console.error("Market Manager cloud load failed:",error);return "error";}
   if(row?.data){
     data=row.data;
     localStorage.setItem(KEY,JSON.stringify(data));
+    if(mmExportObserverReady&&!authError&&mmExportEpoch===exportEpoch&&typeof user.id==='string'&&user.id&&(mmExportAuthObserved===undefined||mmExportAuthObserved===user.id)&&Array.isArray(data.markets)&&Array.isArray(data.events))mmExportOwner=user.id;
     return "loaded";
   }
   const ok=await saveToCloud();
@@ -314,10 +317,115 @@ function stockPage(){
  let es=data.events.filter(e=>e.date>=today()&&['Booked','Paid'].includes(e.status)).sort((a,b)=>a.date.localeCompare(b.date));
  return `<h2>Stock forecast</h2><p class="muted">Uses each market's takings history and, when you log it, the actual blend mix sold there. Low-confidence forecasts use Craic's current general sales pattern until that market teaches us better.</p>${es.map(e=>{let f=forecastForEvent(e),st=marketStats(e.marketId);return `<div class="card"><div class="row"><div><h3>${esc(eventDisplayName(e))}</h3><div class="muted">${fmtDate(e.date)} · ${st?st.count+' previous result'+(st.count===1?'':'s'):'no history yet'} · <b>${f.confidence} confidence</b></div></div><button data-action="editEvent" data-id="${e.id}">Open</button></div>${st?`<div class="result-grid"><div class="metric"><span class="muted">Expected takings</span><b>${money(f.expected)}</b></div><div class="metric"><span class="muted">Core pouch guide</span><b>${f.pouches}</b></div><div class="metric"><span class="muted">Pack with 20% buffer</span><b>${f.buffer}</b></div></div><h4>Suggested blend load</h4><div class="blend-forecast">${CRAIC_BLENDS.map(x=>`<div><span>${esc(x)}</span><b>${f.byBlend[x]}</b></div>`).join('')}</div><p class="muted">${f.profile.events?`Based on ${f.profile.events} event${f.profile.events===1?'':'s'} with blend-level sales logged at this market.`:'No blend-level history here yet, so this uses Craic’s general mix as a starting point.'}</p>`:'<p>Add a result from this market before relying on a stock number.</p>'}</div>`}).join('')||'<div class="card empty">No booked markets to forecast yet.</div>'}`;
 }
-function settingsPage(){return `<h2>Settings</h2>${marketCostSettings()}<div class="card"><h3>Business profile</h3><label>Business name</label><input id="businessName" value="${esc(data.settings.businessName||'Craic Larder')}"><button data-action="saveBusiness">Save business name</button></div><div class="card"><h3>Travel</h3><div class="two">${field('Craic base postcode','basePostcode',data.settings.basePostcode)}${field('Mileage rate (£/mile)','mileageRate',data.settings.mileageRate,'number')}</div><p class="muted">Return mileage × rate. Default rate is 55p/mile for 2026/27.</p><button data-action="saveTravel">Save travel settings</button></div><div class="card"><h3>Default market checklist</h3><p class="muted">New events copy this list. Editing an event checklist never changes this master list.</p><div id="defaultChecks">${data.settings.defaultChecklist.map((x,i)=>`<div class="row"><span>${esc(x)}</span><button data-action="removeDefault" data-i="${i}">Remove</button></div>`).join('')}</div><br><button data-action="addDefault">+ Add item</button></div><div class="card"><h3>Data</h3><p class="muted">Your account uses cloud sync and a local browser copy. Export a JSON backup regularly. Keep backups private.</p><button data-action="export">Export backup</button> </div>`}
+
+let mmExportOwner=null,mmExportEpoch=0,mmExportAuthObserved,mmExportObserverReady=false,mmExportBusy=false,mmPreparedExport=null;
+function mmInvalidateExport(){const pending=mmPreparedExport&&!mmPreparedExport.clicked;mmExportOwner=null;mmExportEpoch++;mmClearPrepared();if(pending)mmExportMessage('Download stopped: cloud account changed. Reconnect or reload first.')}
+function mmDisposePrepared(p){clearTimeout(p.timer);URL.revokeObjectURL(p.url);p.link.remove();if(mmPreparedExport===p)mmPreparedExport=null}
+function mmClearPrepared(){const p=mmPreparedExport;mmPreparedExport=null;if(p){p.link.remove();if(!p.clicked)mmDisposePrepared(p)}}
+if(typeof supabaseClient.auth.onAuthStateChange==='function'){
+ try{
+   supabaseClient.auth.onAuthStateChange((event,session)=>{
+     const current=session?.user?.id??null;
+     if(event==='SIGNED_OUT'||(mmExportAuthObserved!==undefined&&current!==mmExportAuthObserved)||(mmExportOwner&&current!==mmExportOwner))mmInvalidateExport();
+     mmExportAuthObserved=current;
+   });
+   mmExportObserverReady=true;
+ }catch(error){console.error('Market Manager export account monitor unavailable');}
+}
+function mmExportMessage(message){
+ const status=document.getElementById('mmExportStatus');
+ if(status)status.textContent=message;
+}
+async function mmRequestExport(kind){
+ // Only exports are gated here; no cloud save or authentication policy changes.
+ const owner=mmExportOwner,epoch=mmExportEpoch;
+ if(!owner){mmExportMessage('Export unavailable until your cloud account has loaded. Reconnect or reload first.');return}
+ if(mmExportBusy)return;
+ const status=document.getElementById('mmExportStatus');if(!status)return;
+ mmClearPrepared();
+ mmExportBusy=true;
+ mmExportMessage('Checking your signed-in account...');
+ try{
+   const result=await supabaseClient.auth.getUser();
+   if(result.error||result.data?.user?.id!==owner||mmExportOwner!==owner||mmExportEpoch!==epoch||(mmExportAuthObserved!==undefined&&mmExportAuthObserved!==owner)){
+     if(mmExportEpoch===epoch)mmInvalidateExport();
+     mmExportMessage('Export stopped: cloud account not confirmed. Reconnect or reload first.');return;
+   }
+   if(document.getElementById('mmExportStatus')!==status)return;
+   mmPrepareExport(data,kind,owner,epoch,status);
+ }catch(error){
+   if(mmExportEpoch===epoch)mmInvalidateExport();
+   mmExportMessage('Export stopped: could not confirm cloud account. Reconnect or reload first.');
+ }finally{mmExportBusy=false}
+}
+function mmHistoryExport(raw){
+ if(!raw||!Array.isArray(raw.markets)||!Array.isArray(raw.events))throw Error('Market Manager data is unavailable.');
+ if(raw.markets.length>10000||raw.events.length>10000)throw Error('MarketFinder history export is limited to 10,000 records. Use the full backup instead.');
+ // Keep importer fields only. Preserve missing/invalid values and original IDs, including duplicates.
+ const prim=(v)=>['string','number','boolean'].includes(typeof v)?v:null;
+ const pick=(obj,names)=>Object.fromEntries(names.map(k=>[k,prim(obj?.[k])]));
+ const markets=raw.markets.map(m=>m===null?null:{
+   ...pick(m,['id','name','venue','town']),
+   ...(/\bdemo data\b/i.test(String(m?.notes||''))?{notes:'DEMO DATA'}:{})
+ });
+ const events=raw.events.map(e=>e===null?null:{
+   ...pick(e,['id','marketId','date','eventTitle','status','pitchFee','paid','eventType','applicationDeadline','paymentDeadline','setupFrom','tradeStart','tradeFinish','packFinish']),
+   ...(/^demo event$/i.test(String(e?.instructions||'').trim())?{instructions:'Demo event'}:{}),
+   results:{
+     ...pick(e?.results,['takings','travelCost','productCost','paymentCharges','totalHours','otherCosts','bookAgain']),
+     ...(Array.isArray(e?.results?.expenses)?{expenses:e.results.expenses.map(x=>({amount:prim(x?.amount)}))}:{}),
+     ...(/estimated/i.test(typeof e?.results?.costSource==='string'?e.results.costSource.trim().slice(0,500):'')?{costSource:'estimated'}:{})
+   }
+ });
+ return {format:'market-manager-history-v1',markets,events};
+}
+function mmBackupStamp(d=new Date()){
+ // Local date and time preserve separate copies, regardless of UTC offset.
+ const pad=n=>String(n).padStart(2,'0');
+ return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'-'+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds())+'-'+String(d.getMilliseconds()).padStart(3,'0');
+}
+function mmPrepareExport(raw,kind,owner,epoch,status){
+ try{
+  const selected=kind==='history'?mmHistoryExport(raw):raw;
+  if(!selected||!Array.isArray(selected.events)||!Array.isArray(selected.markets))throw Error('Market Manager data is unavailable.');
+  const json=JSON.stringify(selected,null,2);
+  const blob=new Blob([json],{type:'application/json'});
+  const link=document.createElement('a'),message=document.createElement('span');
+  const url=URL.createObjectURL(blob);
+  link.href=url;link.download=(kind==='history'?'market-manager-history-':'market-manager-backup-')+mmBackupStamp()+'.json';
+  link.textContent=kind==='history'?'Download MarketFinder history':'Download full backup';
+  link.style.cssText='display:inline-block;padding:12px 14px;margin:8px 0;color:white;background:#111827;border-radius:10px;font-weight:600;text-decoration:none';
+  message.textContent='Your file is ready. Tap to download.';
+  const prepared={owner,epoch,url,link,clicked:false,expires:Date.now()+60000};
+  mmPreparedExport=prepared;
+  prepared.timer=setTimeout(()=>{
+    if(mmPreparedExport===prepared){mmExportMessage('Download link expired. Prepare another export.');}
+    mmDisposePrepared(prepared);
+  },60000);
+  link.onclick=event=>{
+   // The actual download starts from the second, real user tap (iOS-friendly).
+   if(mmPreparedExport!==prepared||prepared.clicked||mmExportOwner!==owner||mmExportEpoch!==epoch||(mmExportAuthObserved!==undefined&&mmExportAuthObserved!==owner)||document.getElementById('mmExportStatus')!==status||Date.now()>=prepared.expires){
+    event.preventDefault();
+    if(mmPreparedExport===prepared){mmClearPrepared();mmExportMessage('Download expired or account changed. Prepare a new export.');}
+    return;
+   }
+   prepared.clicked=true;
+   message.textContent='Download requested: '+selected.events.length+' market dates. Check your Files or Downloads folder.';
+   // Keep the URL valid during browser download handling, then release it.
+   clearTimeout(prepared.timer);
+   prepared.timer=setTimeout(()=>mmDisposePrepared(prepared),60000);
+   setTimeout(()=>link.remove(),0);
+  };
+  status.replaceChildren(message,document.createElement('br'),link);
+ }catch(error){
+  mmClearPrepared();
+  if(status)status.textContent=error instanceof Error&&error.message.startsWith('MarketFinder history export is limited')?error.message:'Could not prepare the export. Try again.';
+ }
+}
+function settingsPage(){return `<h2>Settings</h2>${marketCostSettings()}<div class="card"><h3>Business profile</h3><label>Business name</label><input id="businessName" value="${esc(data.settings.businessName||'Craic Larder')}"><button data-action="saveBusiness">Save business name</button></div><div class="card"><h3>Travel</h3><div class="two">${field('Craic base postcode','basePostcode',data.settings.basePostcode)}${field('Mileage rate (£/mile)','mileageRate',data.settings.mileageRate,'number')}</div><p class="muted">Return mileage × rate. Default rate is 55p/mile for 2026/27.</p><button data-action="saveTravel">Save travel settings</button></div><div class="card"><h3>Default market checklist</h3><p class="muted">New events copy this list. Editing an event checklist never changes this master list.</p><div id="defaultChecks">${data.settings.defaultChecklist.map((x,i)=>`<div class="row"><span>${esc(x)}</span><button data-action="removeDefault" data-i="${i}">Remove</button></div>`).join('')}</div><br><button data-action="addDefault">+ Add item</button></div><div class="card"><h3>Data</h3><p class="muted">Your account uses cloud sync and a local browser copy. Export a dated full JSON backup regularly. Export requires a successfully loaded, signed-in cloud account. It contains private records, including contacts and personal commitments.</p><button data-action="export">Prepare full backup</button><h4>MarketFinder trader history</h4><p class="muted">Export only market dates, event and venue names, payment status and recorded sales/costs. Leaves out personal commitments, organiser contacts, separate street-address fields and private notes/instructions. Event and venue names are kept as entered. This is still private business data and is not a full backup. Select it in MarketFinder → Trader workspace → Bring your Market Manager history. Nothing is sent automatically. Both exports give you a download button after the account check.</p><button data-action="exportHistory">Prepare MarketFinder history</button><p class="muted" id="mmExportStatus" role="status" aria-live="polite"></p></div>`}
 function placeholder(t,s){return `<h2>${t}</h2><div class="card empty">${s}</div>`}
 function bind(){let filter=document.getElementById('settingFilter');if(filter)filter.onchange=()=>{settingFilter=filter.value;render()};let search=document.getElementById('marketSearch');if(search)search.oninput=()=>{marketSearch=search.value;const pos=search.selectionStart;render();const next=document.getElementById('marketSearch');if(next){next.focus();next.setSelectionRange(pos,pos)}};let sort=document.getElementById('marketSort');if(sort)sort.onchange=()=>{marketSort=sort.value;render()};let view=document.getElementById('marketView');if(view)view.onchange=()=>{marketView=view.value;render()};document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>action(b.dataset.action,b.dataset.id,b.dataset.i))}
-function action(a,id,i){if(a==='importMarketCosts'){importMarketCosts();return}if(a==='dashboardFilter'){dashboardFilter=dashboardFilter===id?'':id;render();return}if(a==='editOrganiser'){openOrganiser(id);return}if(a==='importBooking'){importBooking();return}if(a==='quickResults'){quickResults(id);return}if(a==='quickPaid'){const e=data.events.find(x=>x.id===id);if(e&&!e.paid&&confirm('Mark pitch as paid?')){e.paid=true;save()}return}if(a==='saveBusiness'){data.settings.businessName=String(document.getElementById('businessName').value||'').trim();save();return}if(a==='organiserMarket'){openMarket(null,{organiserId:id});return}if(a==='bulkEvents'){openBulkDates(id);return}if(a==='toggleMarket'){marketExpanded.has(id)?marketExpanded.delete(id):marketExpanded.add(id);render();return}if(a==='favouriteMarket'){let m=market(id);if(m){m.favourite=!m.favourite;save()}return}if(a==='archiveMarket'){let m=market(id);if(m){m.archived=!m.archived;save()}return}if(a==='calView'){calendarView=id;render();return}if(a==='calDay'){calendarCursor=new Date(id+'T12:00:00');calendarView='day';render();return}if(a==='prevMonth'||a==='nextMonth'){const n=a==='prevMonth'?-1:1;calendarCursor=calendarView==='month'?new Date(calendarCursor.getFullYear(),calendarCursor.getMonth()+n,1):calShift(calendarCursor,n*(calendarView==='week'?7:1));render();return}if(a==='thisMonth'){calendarCursor=new Date();render();return}if(a==='saveTravel'){let bp=document.querySelector('[name="basePostcode"]'),mr=document.querySelector('[name="mileageRate"]');data.settings.basePostcode=(bp?.value||'PA2 8TR').trim().toUpperCase();data.settings.mileageRate=Number(mr?.value||0.55);save();return;}if(a==='addMarket')openMarket(); if(a==='editMarket')openMarket(id); if(a==='duplicateMarket'){const m=market(id);if(m)openMarket(null,{...m,id:undefined,name:'',venue:'',town:'',address:'',notes:'',honeyPermission:'Awaiting confirmation',defaultParking:'',defaultInstructions:''})} if(a==='addEvent')openEvent(null,id); if(a==='editEvent')openEvent(id); if(a==='addPersonal')openPersonal(); if(a==='removeDefault'){data.settings.defaultChecklist.splice(+i,1);save()} if(a==='addDefault'){let x=prompt('Checklist item');if(x){data.settings.defaultChecklist.push(x);save()}} if(a==='export'){let blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download='market-manager-backup.json';a.click();URL.revokeObjectURL(u)} if(a==='reset'&&confirm('Reset everything back to demo data?')){data=structuredClone(demo);save()}}
+function action(a,id,i){if(a==='importMarketCosts'){importMarketCosts();return}if(a==='dashboardFilter'){dashboardFilter=dashboardFilter===id?'':id;render();return}if(a==='editOrganiser'){openOrganiser(id);return}if(a==='importBooking'){importBooking();return}if(a==='quickResults'){quickResults(id);return}if(a==='quickPaid'){const e=data.events.find(x=>x.id===id);if(e&&!e.paid&&confirm('Mark pitch as paid?')){e.paid=true;save()}return}if(a==='saveBusiness'){data.settings.businessName=String(document.getElementById('businessName').value||'').trim();save();return}if(a==='organiserMarket'){openMarket(null,{organiserId:id});return}if(a==='bulkEvents'){openBulkDates(id);return}if(a==='toggleMarket'){marketExpanded.has(id)?marketExpanded.delete(id):marketExpanded.add(id);render();return}if(a==='favouriteMarket'){let m=market(id);if(m){m.favourite=!m.favourite;save()}return}if(a==='archiveMarket'){let m=market(id);if(m){m.archived=!m.archived;save()}return}if(a==='calView'){calendarView=id;render();return}if(a==='calDay'){calendarCursor=new Date(id+'T12:00:00');calendarView='day';render();return}if(a==='prevMonth'||a==='nextMonth'){const n=a==='prevMonth'?-1:1;calendarCursor=calendarView==='month'?new Date(calendarCursor.getFullYear(),calendarCursor.getMonth()+n,1):calShift(calendarCursor,n*(calendarView==='week'?7:1));render();return}if(a==='thisMonth'){calendarCursor=new Date();render();return}if(a==='saveTravel'){let bp=document.querySelector('[name="basePostcode"]'),mr=document.querySelector('[name="mileageRate"]');data.settings.basePostcode=(bp?.value||'PA2 8TR').trim().toUpperCase();data.settings.mileageRate=Number(mr?.value||0.55);save();return;}if(a==='addMarket')openMarket(); if(a==='editMarket')openMarket(id); if(a==='duplicateMarket'){const m=market(id);if(m)openMarket(null,{...m,id:undefined,name:'',venue:'',town:'',address:'',notes:'',honeyPermission:'Awaiting confirmation',defaultParking:'',defaultInstructions:''})} if(a==='addEvent')openEvent(null,id); if(a==='editEvent')openEvent(id); if(a==='addPersonal')openPersonal(); if(a==='removeDefault'){data.settings.defaultChecklist.splice(+i,1);save()} if(a==='addDefault'){let x=prompt('Checklist item');if(x){data.settings.defaultChecklist.push(x);save()}} if(a==='export'||a==='exportHistory'){mmRequestExport(a==='exportHistory'?'history':'full');return} if(a==='reset'&&confirm('Reset everything back to demo data?')){data=structuredClone(demo);save()}}
 function field(label,name,val='',type='text'){let extra=type==='number'?' step="0.01" inputmode="decimal"':'';return `<div class="field"><label>${label}</label><input type="${type}"${extra} name="${name}" lang="en-GB" value="${esc(val??'')}"></div>`}
 
 function importSuggestions(raw){
